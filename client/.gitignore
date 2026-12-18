@@ -1,0 +1,25 @@
+
+# Dependencies
+node_modules/
+**/node_modules/
+
+# Environment secrets
+.env
+.env.*
+!.env.example
+
+# Build files
+dist/
+build/
+
+# Logs
+*.log
+
+# Uploaded media
+server/uploads/
+uploads/
+
+# Database backups
+*.sql
+*.dump
+*.backup
