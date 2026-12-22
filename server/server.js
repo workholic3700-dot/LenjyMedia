@@ -33,6 +33,13 @@ app.use(
   })
 );
 
+// Preserve the original request body for Settlo webhook verification.
+app.use(
+  "/api/payments/settlo/webhook",
+  express.raw({ type: "application/json" })
+);
+
+// Parse JSON for all other API routes.
 app.use(express.json());
 
 // Serve movie posters

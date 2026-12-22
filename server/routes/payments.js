@@ -1,18 +1,250 @@
 
 const express = require("express");
+const crypto = require("crypto");
+const axios = require("axios");
+
 const pool = require("../config/db");
 const requireCustomer = require("../middleware/requireCustomer");
 const requireAdmin = require("../middleware/adminAuth");
 
 const {
-  generateOrderId,
-  createSelcomOrder,
   verifySelcomPayment,
 } = require("../services/selcomService");
 
 const router = express.Router();
 
-// CUSTOMER: Create or resume a Selcom checkout
+const SETTLO_BASE_URL = (
+  process.env.SETTLO_BASE_URL || "https://api.settlopay.co.tz"
+).replace(/\/+$/, "");
+
+const SETTLO_VERSION = "2026-04-29";
+
+const FINAL_SETTLO_STATES = [
+  "FAILED",
+  "EXPIRED",
+  "CANCELLED",
+  "BLOCKED",
+  "REFUNDED",
+];
+
+// --------------------------------------------------
+// SETTLO HELPERS
+// --------------------------------------------------
+
+function getSettloHeaders(extraHeaders = {}) {
+  const secretKey = process.env.SETTLO_SECRET_KEY;
+
+  if (!secretKey) {
+    throw new Error("SETTLO_SECRET_KEY is not configured.");
+  }
+
+  return {
+    Authorization: `Bearer ${secretKey}`,
+    "Settlo-Version": SETTLO_VERSION,
+    "Content-Type": "application/json",
+    ...extraHeaders,
+  };
+}
+
+function normalizeTanzanianPhone(phone) {
+  let value = String(phone || "").replace(/[\s-]/g, "");
+
+  if (value.startsWith("0")) {
+    value = `+255${value.substring(1)}`;
+  } else if (value.startsWith("255")) {
+    value = `+${value}`;
+  }
+
+  if (!/^\+255[67]\d{8}$/.test(value)) {
+    return null;
+  }
+
+  return value;
+}
+
+function getMerchantReference(paymentId) {
+  return `LENJYMEDIA-${paymentId}`;
+}
+
+async function createSettloPayment(payment, movie) {
+  const phone = normalizeTanzanianPhone(payment.settlo_phone);
+
+  if (!phone) {
+    throw new Error("Invalid payment phone number.");
+  }
+
+  const amount = Number(payment.amount);
+
+  if (!Number.isFinite(amount) || amount <= 0) {
+    throw new Error("Invalid payment amount.");
+  }
+
+  const merchantReference = getMerchantReference(payment.id);
+
+  const payload = {
+    amount: {
+      value: amount,
+      currency: "TZS",
+    },
+    method: "mobile_money",
+    method_data: {
+      phone,
+    },
+    merchant_reference: merchantReference,
+    description: `LenjyMedia movie: ${movie.title}`,
+  };
+
+  const response = await axios.post(
+    `${SETTLO_BASE_URL}/v1/payments`,
+    payload,
+    {
+      headers: getSettloHeaders({
+        "Idempotency-Key": `lenjymedia-payment-${payment.id}-attempt-1`,
+      }),
+      timeout: 15000,
+    }
+  );
+
+  return response.data;
+}
+
+async function retrieveSettloPayment(settloPaymentId) {
+  if (
+    typeof settloPaymentId !== "string" ||
+    !settloPaymentId.startsWith("pi_")
+  ) {
+    throw new Error("Invalid Settlo payment ID.");
+  }
+
+  const response = await axios.get(
+    `${SETTLO_BASE_URL}/v1/payments/${encodeURIComponent(
+      settloPaymentId
+    )}`,
+    {
+      headers: getSettloHeaders(),
+      timeout: 8000,
+    }
+  );
+
+  return response.data;
+}
+
+function isMatchingSettloPayment(payment, providerPayment) {
+  return Boolean(
+    providerPayment &&
+      providerPayment.id === payment.settlo_payment_id &&
+      providerPayment.ref === payment.settlo_reference &&
+      providerPayment.state === "SUCCEEDED" &&
+      providerPayment.amount?.currency === "TZS" &&
+      Number(providerPayment.amount?.value) === Number(payment.amount) &&
+      providerPayment.merchant_reference ===
+        getMerchantReference(payment.id) &&
+      providerPayment.origin === "merchant_initiated"
+  );
+}
+
+async function markSettloPaymentVerified(payment, providerPayment) {
+  if (!isMatchingSettloPayment(payment, providerPayment)) {
+    return false;
+  }
+
+  const result = await pool.query(
+    `UPDATE payments
+     SET status = 'verified',
+         verified_at = CURRENT_TIMESTAMP,
+         transaction_reference = $1,
+         gateway_response = $2,
+         updated_at = CURRENT_TIMESTAMP
+     WHERE id = $3
+       AND status = 'pending'
+       AND payment_method = 'Settlo'
+       AND settlo_payment_id = $4
+       AND settlo_reference = $1
+       AND amount = $5
+       AND currency = 'TZS'
+     RETURNING id`,
+    [
+      providerPayment.ref,
+      JSON.stringify(providerPayment),
+      payment.id,
+      providerPayment.id,
+      providerPayment.amount.value,
+    ]
+  );
+
+  return result.rows.length > 0;
+}
+
+// --------------------------------------------------
+// SETTLO WEBHOOK SIGNATURE
+// --------------------------------------------------
+
+function verifySettloWebhookSignature(req) {
+  const secret = process.env.SETTLO_WEBHOOK_SECRET;
+
+  if (!secret || !Buffer.isBuffer(req.body)) {
+    return false;
+  }
+
+  const signatureHeader = req.headers["settlo-signature"];
+
+  if (typeof signatureHeader !== "string") {
+    return false;
+  }
+
+  const parts = {};
+
+  for (const part of signatureHeader.split(",")) {
+    const separator = part.indexOf("=");
+
+    if (separator === -1) continue;
+
+    const key = part.substring(0, separator).trim();
+    const value = part.substring(separator + 1).trim();
+
+    parts[key] = value;
+  }
+
+  const timestamp = Number(parts.t);
+  const signature = parts.v1;
+
+  if (
+    !Number.isFinite(timestamp) ||
+    !signature ||
+    !/^[a-f0-9]{64}$/i.test(signature)
+  ) {
+    return false;
+  }
+
+  const currentTime = Date.now() / 1000;
+
+  if (Math.abs(currentTime - timestamp) >= 300) {
+    return false;
+  }
+
+  const expectedSignature = crypto
+    .createHmac("sha256", secret)
+    .update(`${parts.t}.`)
+    .update(req.body)
+    .digest("hex");
+
+  const receivedBuffer = Buffer.from(signature, "hex");
+  const expectedBuffer = Buffer.from(expectedSignature, "hex");
+
+  if (receivedBuffer.length !== expectedBuffer.length) {
+    return false;
+  }
+
+  return crypto.timingSafeEqual(
+    receivedBuffer,
+    expectedBuffer
+  );
+}
+
+// --------------------------------------------------
+// CUSTOMER: CREATE OR RESUME SETTLO PAYMENT
+// --------------------------------------------------
+
 router.post("/", requireCustomer, async (req, res) => {
   let lockClient = null;
   let lockAcquired = false;
@@ -38,8 +270,6 @@ router.post("/", requireCustomer, async (req, res) => {
       });
     }
 
-    // Acquire a PostgreSQL advisory lock for this customer/movie.
-    // Simultaneous requests for the same movie must wait.
     lockClient = await pool.connect();
 
     await lockClient.query(
@@ -49,7 +279,6 @@ router.post("/", requireCustomer, async (req, res) => {
 
     lockAcquired = true;
 
-    // Find the published premium movie.
     const movieResult = await lockClient.query(
       `SELECT id, title, price
        FROM movies
@@ -68,7 +297,6 @@ router.post("/", requireCustomer, async (req, res) => {
 
     const movie = movieResult.rows[0];
 
-    // Find the customer.
     const customerResult = await lockClient.query(
       `SELECT id, full_name, email, phone, country
        FROM customers
@@ -85,7 +313,18 @@ router.post("/", requireCustomer, async (req, res) => {
 
     const customer = customerResult.rows[0];
 
-    // Check whether the customer already purchased this movie.
+    const requestedPhone = normalizeTanzanianPhone(
+      req.body.phone || customer.phone
+    );
+
+    if (!requestedPhone) {
+      return res.status(400).json({
+        success: false,
+        message:
+          "Enter a valid Tanzanian mobile number, for example 0712345678.",
+      });
+    }
+
     const existingPurchase = await lockClient.query(
       `SELECT id
        FROM payments
@@ -103,46 +342,141 @@ router.post("/", requireCustomer, async (req, res) => {
       });
     }
 
-    // Check for an existing pending payment.
     const existingPending = await lockClient.query(
       `SELECT *
        FROM payments
        WHERE customer_id = $1
          AND movie_id = $2
+         AND payment_method = 'Settlo'
          AND status = 'pending'
        ORDER BY created_at DESC
        LIMIT 1`,
       [customerId, movieId]
     );
 
-    let payment;
+    let payment = null;
 
     if (existingPending.rows.length > 0) {
       payment = existingPending.rows[0];
 
-      // Old manual payments cannot be resumed through Selcom.
-      if (!payment.selcom_order_id) {
-        return res.status(409).json({
-          success: false,
-          message:
-            "You have an older pending payment. Please contact support or have an administrator review it.",
-          payment_id: payment.id,
-        });
-      }
+      // Check the provider first when an intent already exists.
+      // This allows a new attempt after a terminal failure.
+      if (payment.settlo_payment_id) {
+        const providerPayment = await retrieveSettloPayment(
+          payment.settlo_payment_id
+        );
 
-      // Reuse an existing checkout link.
-      if (payment.checkout_url) {
-        return res.json({
-          success: true,
-          mode: "live",
-          message: "Your existing checkout is ready.",
-          payment_id: payment.id,
-          order_id: payment.selcom_order_id,
-          checkout_url: payment.checkout_url,
-        });
+        if (providerPayment.state === "SUCCEEDED") {
+          const verified = await markSettloPaymentVerified(
+            payment,
+            providerPayment
+          );
+
+          if (verified) {
+            return res.json({
+              success: true,
+              message: "Payment verified successfully.",
+              payment_id: payment.id,
+              status: "verified",
+            });
+          }
+
+          return res.status(409).json({
+            success: false,
+            message:
+              "Payment details did not match. Please contact support.",
+          });
+        }
+
+        if (FINAL_SETTLO_STATES.includes(providerPayment.state)) {
+          await lockClient.query(
+            `UPDATE payments
+             SET status = 'failed',
+                 gateway_response = $1,
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE id = $2
+               AND status = 'pending'`,
+            [JSON.stringify(providerPayment), payment.id]
+          );
+
+          payment = null;
+        } else {
+          const savedPhone = normalizeTanzanianPhone(
+            payment.settlo_phone || customer.phone
+          );
+
+          if (!savedPhone || savedPhone !== requestedPhone) {
+            return res.status(409).json({
+              success: false,
+              message:
+                "A payment is already pending for another phone number. Complete or wait for that payment to expire before using a different number.",
+            });
+          }
+
+          if (!payment.settlo_phone) {
+            await lockClient.query(
+              `UPDATE payments
+               SET settlo_phone = $1,
+                   updated_at = CURRENT_TIMESTAMP
+               WHERE id = $2
+                 AND status = 'pending'`,
+              [savedPhone, payment.id]
+            );
+
+            payment.settlo_phone = savedPhone;
+          }
+
+          return res.json({
+            success: true,
+            message:
+              providerPayment.message ||
+              "Please approve the payment prompt on your phone.",
+            payment_id: payment.id,
+            settlo_payment_id: payment.settlo_payment_id,
+            reference: payment.settlo_reference,
+            payment_status: providerPayment.state,
+            next_action: providerPayment.next_action || null,
+          });
+        }
+      } else {
+        // An old record without a provider ID may be retried.
+        const savedPhone = normalizeTanzanianPhone(
+          payment.settlo_phone || customer.phone
+        );
+
+        if (!savedPhone) {
+          return res.status(409).json({
+            success: false,
+            message:
+              "The previous payment has no valid saved phone number. Please contact support.",
+          });
+        }
+
+        if (savedPhone !== requestedPhone) {
+          return res.status(409).json({
+            success: false,
+            message:
+              "A payment is already pending for another phone number. Please use that number or wait until the payment is resolved.",
+          });
+        }
+
+        if (!payment.settlo_phone) {
+          await lockClient.query(
+            `UPDATE payments
+             SET settlo_phone = $1,
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE id = $2
+               AND status = 'pending'`,
+            [savedPhone, payment.id]
+          );
+
+          payment.settlo_phone = savedPhone;
+        }
       }
-    } else {
-      // Movie prices are currently stored in TZS.
+    }
+
+    // Create a new payment if there is no reusable pending payment.
+    if (!payment) {
       const amount = Number(movie.price);
 
       if (!Number.isFinite(amount) || amount <= 0) {
@@ -152,7 +486,6 @@ router.post("/", requireCustomer, async (req, res) => {
         });
       }
 
-      // Create a new pending payment.
       const insertResult = await lockClient.query(
         `INSERT INTO payments (
           customer_id,
@@ -160,75 +493,78 @@ router.post("/", requireCustomer, async (req, res) => {
           amount,
           currency,
           payment_method,
-          status
+          status,
+          settlo_phone
         )
-        VALUES ($1, $2, $3, 'TZS', 'Selcom', 'pending')
+        VALUES ($1, $2, $3, 'TZS', 'Settlo', 'pending', $4)
         RETURNING *`,
-        [customerId, movieId, amount]
+        [customerId, movieId, amount, requestedPhone]
       );
 
       payment = insertResult.rows[0];
-
-      // Generate and save the Selcom order ID.
-      const orderId = generateOrderId(payment.id);
-
-      const updateResult = await lockClient.query(
-        `UPDATE payments
-         SET selcom_order_id = $1,
-             updated_at = CURRENT_TIMESTAMP
-         WHERE id = $2
-         RETURNING *`,
-        [orderId, payment.id]
-      );
-
-      payment = updateResult.rows[0];
     }
 
-    // Create or resume the Selcom checkout.
-    // The advisory lock remains held during this operation.
-    const checkout = await createSelcomOrder(
+    const settloPayment = await createSettloPayment(
       payment,
-      customer,
       movie
     );
 
-    // Save the checkout URL and gateway response.
-    await lockClient.query(
+    if (
+      !settloPayment.id ||
+      !settloPayment.ref ||
+      !settloPayment.state ||
+      settloPayment.merchant_reference !==
+        getMerchantReference(payment.id) ||
+      Number(settloPayment.amount?.value) !== Number(payment.amount) ||
+      settloPayment.amount?.currency !== "TZS"
+    ) {
+      throw new Error("Settlo returned an invalid payment response.");
+    }
+
+    const updateResult = await lockClient.query(
       `UPDATE payments
-       SET checkout_url = $1,
-           gateway_response = $2,
+       SET settlo_payment_id = $1,
+           settlo_reference = $2,
+           gateway_response = $3,
            updated_at = CURRENT_TIMESTAMP
-       WHERE id = $3`,
+       WHERE id = $4
+         AND status = 'pending'
+       RETURNING id`,
       [
-        checkout.checkout_url,
-        JSON.stringify(
-          checkout.response || {
-            mode: checkout.mode,
-            message: checkout.message,
-          }
-        ),
+        settloPayment.id,
+        settloPayment.ref,
+        JSON.stringify(settloPayment),
         payment.id,
       ]
     );
 
+    if (updateResult.rows.length === 0) {
+      throw new Error("Could not save the Settlo payment.");
+    }
+
     return res.status(201).json({
       success: true,
-      mode: checkout.mode,
-      message: checkout.message || "Selcom checkout created.",
+      message:
+        settloPayment.message ||
+        "Payment request sent. Please check your phone.",
       payment_id: payment.id,
-      order_id: checkout.order_id,
-      checkout_url: checkout.checkout_url,
+      settlo_payment_id: settloPayment.id,
+      reference: settloPayment.ref,
+      payment_status: settloPayment.state,
+      next_action: settloPayment.next_action || null,
     });
   } catch (error) {
-    console.error("Create Selcom checkout error:", error);
+    console.error(
+      "Create Settlo payment error:",
+      error.response?.data || error.message
+    );
 
     return res.status(502).json({
       success: false,
       message:
-        "Could not create the payment checkout. Your payment record remains pending and can be retried.",
+        "Could not create or retrieve the payment. Your payment record remains pending and can be retried.",
     });
   } finally {
-    // Always release the advisory lock and database connection.
     if (lockClient) {
       if (lockAcquired) {
         try {
@@ -249,9 +585,317 @@ router.post("/", requireCustomer, async (req, res) => {
   }
 });
 
-// SELCOM: Payment notification callback
-// This endpoint is public so Selcom can reach it.
-// The callback body alone is NEVER trusted as proof of payment.
+// --------------------------------------------------
+// CUSTOMER: CHECK SETTLO PAYMENT STATUS
+// --------------------------------------------------
+
+router.get("/:id/status", requireCustomer, async (req, res) => {
+  try {
+    const paymentId = Number(req.params.id);
+    const customerId = Number(req.session.customerId);
+
+    if (!Number.isInteger(paymentId) || paymentId <= 0) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid payment ID.",
+      });
+    }
+
+    const result = await pool.query(
+      `SELECT *
+       FROM payments
+       WHERE id = $1
+         AND customer_id = $2
+         AND payment_method = 'Settlo'
+       LIMIT 1`,
+      [paymentId, customerId]
+    );
+
+    if (result.rows.length === 0) {
+      return res.status(404).json({
+        success: false,
+        message: "Payment not found.",
+      });
+    }
+
+    const payment = result.rows[0];
+
+    if (payment.status === "verified") {
+      return res.json({
+        success: true,
+        payment_status: "SUCCEEDED",
+        status: "verified",
+      });
+    }
+
+    if (payment.status === "failed") {
+      return res.json({
+        success: true,
+        payment_status: "FAILED",
+        status: "failed",
+      });
+    }
+
+    if (!payment.settlo_payment_id) {
+      return res.json({
+        success: true,
+        payment_status: "PENDING",
+        status: payment.status,
+      });
+    }
+
+    const providerPayment = await retrieveSettloPayment(
+      payment.settlo_payment_id
+    );
+
+    if (providerPayment.state === "SUCCEEDED") {
+      const verified = await markSettloPaymentVerified(
+        payment,
+        providerPayment
+      );
+
+      if (!verified) {
+        return res.status(409).json({
+          success: false,
+          message:
+            "Payment verification failed because the payment details did not match.",
+        });
+      }
+    }
+
+    if (FINAL_SETTLO_STATES.includes(providerPayment.state)) {
+      await pool.query(
+        `UPDATE payments
+         SET status = 'failed',
+             gateway_response = $1,
+             updated_at = CURRENT_TIMESTAMP
+         WHERE id = $2
+           AND status = 'pending'`,
+        [JSON.stringify(providerPayment), payment.id]
+      );
+    }
+
+    return res.json({
+      success: true,
+      payment_status: providerPayment.state,
+      status:
+        providerPayment.state === "SUCCEEDED"
+          ? "verified"
+          : FINAL_SETTLO_STATES.includes(providerPayment.state)
+            ? "failed"
+            : "pending",
+      message: providerPayment.message || null,
+    });
+  } catch (error) {
+    console.error(
+      "Settlo payment status error:",
+      error.response?.data || error.message
+    );
+
+    return res.status(502).json({
+      success: false,
+      message: "Could not retrieve payment status.",
+    });
+  }
+});
+
+// --------------------------------------------------
+// SETTLO: SECURE WEBHOOK
+// --------------------------------------------------
+
+router.post("/settlo/webhook", async (req, res) => {
+  const client = await pool.connect();
+
+  let transactionStarted = false;
+
+  try {
+    if (!verifySettloWebhookSignature(req)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid webhook signature.",
+      });
+    }
+
+    let event;
+
+    try {
+      event = JSON.parse(req.body.toString("utf8"));
+    } catch (parseError) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid webhook JSON.",
+      });
+    }
+
+    const eventId = String(
+      req.headers["settlo-event-id"] || ""
+    ).trim();
+
+    if (!eventId || eventId.length > 150 || !event.type) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid webhook event.",
+      });
+    }
+
+    await client.query("BEGIN");
+    transactionStarted = true;
+
+    const eventInsert = await client.query(
+      `INSERT INTO settlo_webhook_events (
+        event_id,
+        event_type,
+        api_version
+      )
+      VALUES ($1, $2, $3)
+      ON CONFLICT (event_id) DO NOTHING
+      RETURNING event_id`,
+      [
+        eventId,
+        event.type,
+        event.api_version || null,
+      ]
+    );
+
+    if (eventInsert.rows.length === 0) {
+      await client.query("COMMIT");
+      transactionStarted = false;
+
+      return res.json({
+        success: true,
+        message: "Duplicate event already received.",
+      });
+    }
+
+    if (event.type !== "payment_intent.succeeded") {
+      await client.query(
+        `UPDATE settlo_webhook_events
+         SET processed_at = CURRENT_TIMESTAMP
+         WHERE event_id = $1`,
+        [eventId]
+      );
+
+      await client.query("COMMIT");
+      transactionStarted = false;
+
+      return res.json({
+        success: true,
+        message: "Event received.",
+      });
+    }
+
+    const data = event.data || {};
+
+    if (
+      !data.id ||
+      !data.ref ||
+      data.state !== "SUCCEEDED" ||
+      data.origin !== "merchant_initiated"
+    ) {
+      throw new Error("Invalid successful payment event.");
+    }
+
+    const paymentResult = await client.query(
+      `SELECT *
+       FROM payments
+       WHERE settlo_payment_id = $1
+         AND payment_method = 'Settlo'
+       LIMIT 1`,
+      [data.id]
+    );
+
+    if (paymentResult.rows.length === 0) {
+      throw new Error("Matching LenjyMedia payment not found.");
+    }
+
+    const payment = paymentResult.rows[0];
+
+    if (
+      payment.status !== "pending" ||
+      payment.settlo_reference !== data.ref ||
+      data.merchant_reference !== getMerchantReference(payment.id) ||
+      data.currency !== "TZS" ||
+      Number(data.amount) !== Number(payment.amount)
+    ) {
+      throw new Error("Webhook payment details do not match.");
+    }
+
+    const providerPayment = await retrieveSettloPayment(data.id);
+
+    if (!isMatchingSettloPayment(payment, providerPayment)) {
+      throw new Error(
+        "Settlo's current payment status or details do not match."
+      );
+    }
+
+    const updateResult = await client.query(
+      `UPDATE payments
+       SET status = 'verified',
+           verified_at = CURRENT_TIMESTAMP,
+           transaction_reference = $1,
+           gateway_response = $2,
+           updated_at = CURRENT_TIMESTAMP
+       WHERE id = $3
+         AND status = 'pending'
+         AND payment_method = 'Settlo'
+         AND settlo_payment_id = $4
+         AND settlo_reference = $1
+         AND amount = $5
+         AND currency = 'TZS'
+       RETURNING id`,
+      [
+        providerPayment.ref,
+        JSON.stringify({
+          webhook_event: event,
+          verified_payment: providerPayment,
+        }),
+        payment.id,
+        providerPayment.id,
+        providerPayment.amount.value,
+      ]
+    );
+
+    if (updateResult.rows.length === 0) {
+      throw new Error("Payment could not be marked as verified.");
+    }
+
+    await client.query(
+      `UPDATE settlo_webhook_events
+       SET processed_at = CURRENT_TIMESTAMP
+       WHERE event_id = $1`,
+      [eventId]
+    );
+
+    await client.query("COMMIT");
+    transactionStarted = false;
+
+    return res.json({
+      success: true,
+      message: "Settlo payment verified successfully.",
+    });
+  } catch (error) {
+    if (transactionStarted) {
+      await client.query("ROLLBACK");
+    }
+
+    console.error(
+      "Settlo webhook error:",
+      error.response?.data || error.message
+    );
+
+    return res.status(500).json({
+      success: false,
+      message: "Webhook processing failed.",
+    });
+  } finally {
+    client.release();
+  }
+});
+
+// --------------------------------------------------
+// SELCOM: LEGACY PAYMENT CALLBACK
+// --------------------------------------------------
+
 router.post("/selcom/callback", async (req, res) => {
   try {
     const callback = req.body || {};
@@ -281,7 +925,6 @@ router.post("/selcom/callback", async (req, res) => {
 
     const payment = paymentResult.rows[0];
 
-    // Idempotency: repeated callbacks cannot grant access again.
     if (payment.status === "verified") {
       return res.json({
         success: true,
@@ -296,7 +939,6 @@ router.post("/selcom/callback", async (req, res) => {
       });
     }
 
-    // Independently ask Selcom for the authoritative order status.
     const verification = await verifySelcomPayment(
       callback,
       payment
@@ -339,7 +981,6 @@ router.post("/selcom/callback", async (req, res) => {
       });
     }
 
-    // Verify and update in a database transaction.
     const client = await pool.connect();
 
     try {
@@ -395,7 +1036,10 @@ router.post("/selcom/callback", async (req, res) => {
   }
 });
 
-// CUSTOMER: View their payment history
+// --------------------------------------------------
+// CUSTOMER: PAYMENT HISTORY
+// --------------------------------------------------
+
 router.get("/my", requireCustomer, async (req, res) => {
   try {
     const result = await pool.query(
@@ -410,6 +1054,9 @@ router.get("/my", requireCustomer, async (req, res) => {
          p.selcom_order_id,
          p.selcom_reference,
          p.selcom_transaction_id,
+         p.settlo_payment_id,
+         p.settlo_reference,
+         p.settlo_phone,
          p.checkout_url,
          p.status,
          p.created_at,
@@ -421,21 +1068,24 @@ router.get("/my", requireCustomer, async (req, res) => {
       [req.session.customerId]
     );
 
-    res.json({
+    return res.json({
       success: true,
       payments: result.rows,
     });
   } catch (error) {
     console.error("Customer payment history error:", error);
 
-    res.status(500).json({
+    return res.status(500).json({
       success: false,
       message: "Failed to fetch payment history.",
     });
   }
 });
 
-// ADMIN: View all payments
+// --------------------------------------------------
+// ADMIN: VIEW ALL PAYMENTS
+// --------------------------------------------------
+
 router.get("/admin/all", requireAdmin, async (req, res) => {
   try {
     const result = await pool.query(
@@ -452,66 +1102,40 @@ router.get("/admin/all", requireAdmin, async (req, res) => {
          p.created_at DESC`
     );
 
-    res.json({
+    return res.json({
       success: true,
       payments: result.rows,
     });
   } catch (error) {
     console.error("Admin payment list error:", error);
 
-    res.status(500).json({
+    return res.status(500).json({
       success: false,
       message: "Failed to fetch payments.",
     });
   }
 });
 
-// ADMIN: Manual verification override
-router.patch("/admin/:id/verify", requireAdmin, async (req, res) => {
-  try {
-    const paymentId = Number(req.params.id);
+// --------------------------------------------------
+// ADMIN: MANUAL VERIFICATION DISABLED
+// --------------------------------------------------
 
-    if (!Number.isInteger(paymentId) || paymentId <= 0) {
-      return res.status(400).json({
-        success: false,
-        message: "Invalid payment ID.",
-      });
-    }
-
-    const result = await pool.query(
-      `UPDATE payments
-       SET status = 'verified',
-           verified_at = CURRENT_TIMESTAMP,
-           updated_at = CURRENT_TIMESTAMP
-       WHERE id = $1
-         AND status = 'pending'
-       RETURNING *`,
-      [paymentId]
-    );
-
-    if (result.rows.length === 0) {
-      return res.status(404).json({
-        success: false,
-        message: "Pending payment not found.",
-      });
-    }
-
-    res.json({
-      success: true,
-      message: "Payment manually verified by administrator.",
-      payment: result.rows[0],
-    });
-  } catch (error) {
-    console.error("Verify payment error:", error);
-
-    res.status(500).json({
+router.patch(
+  "/admin/:id/verify",
+  requireAdmin,
+  async (req, res) => {
+    return res.status(403).json({
       success: false,
-      message: "Failed to verify payment.",
+      message:
+        "Manual payment verification is disabled. Payments must be verified by the payment provider.",
     });
   }
-});
+);
 
-// ADMIN: Mark a payment as failed
+// --------------------------------------------------
+// ADMIN: MARK A PAYMENT AS FAILED
+// --------------------------------------------------
+
 router.patch("/admin/:id/fail", requireAdmin, async (req, res) => {
   try {
     const paymentId = Number(req.params.id);
@@ -540,7 +1164,7 @@ router.patch("/admin/:id/fail", requireAdmin, async (req, res) => {
       });
     }
 
-    res.json({
+    return res.json({
       success: true,
       message: "Payment marked as failed.",
       payment: result.rows[0],
@@ -548,7 +1172,7 @@ router.patch("/admin/:id/fail", requireAdmin, async (req, res) => {
   } catch (error) {
     console.error("Mark payment failed error:", error);
 
-    res.status(500).json({
+    return res.status(500).json({
       success: false,
       message: "Failed to update payment.",
     });

@@ -1,7 +1,11 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 
 const API_URL = "/api";
+
+const MPESA_LIPA_NUMBER = "36710656";
+const MPESA_BUSINESS_NAME = "LENJYMEDIA";
+const WHATSAPP_NUMBER = "255629407392";
 
 interface Movie {
   id: number;
@@ -19,36 +23,80 @@ interface Payment {
   amount: string;
   currency: string;
   payment_method: string;
-  transaction_reference: string;
   status: string;
   created_at: string;
+  selcom_order_id?: string | null;
+  selcom_reference?: string | null;
+  selcom_transaction_id?: string | null;
+  settlo_payment_id?: string | null;
+  settlo_reference?: string | null;
+  settlo_phone?: string | null;
+  checkout_url?: string | null;
+}
+
+interface CheckoutResponse {
+  success?: boolean;
+  message?: string;
+  payment_id?: number;
+  settlo_payment_id?: string;
+  reference?: string;
+  payment_status?: string;
+  status?: string;
+  next_action?: {
+    type?: string;
+  } | null;
+}
+
+function normalizeTanzanianPhone(phone: string): string | null {
+  let value = phone.trim().replace(/[\s-]/g, "");
+
+  if (value.startsWith("0")) {
+    value = `+255${value.substring(1)}`;
+  } else if (value.startsWith("255")) {
+    value = `+${value}`;
+  }
+
+  if (!/^\+255[67]\d{8}$/.test(value)) {
+    return null;
+  }
+
+  return value;
 }
 
 function MoviePayment() {
   const { id } = useParams<{ id: string }>();
 
   const [movie, setMovie] = useState<Movie | null>(null);
-  const [method, setMethod] = useState("M-Pesa");
-  const [reference, setReference] = useState("");
   const [payments, setPayments] = useState<Payment[]>([]);
+  const [phoneNumber, setPhoneNumber] = useState("");
   const [loading, setLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
-  const [success, setSuccess] = useState("");
+  const [notice, setNotice] = useState("");
+  const [copied, setCopied] = useState(false);
+
+  const loadPayments = useCallback(async () => {
+    const response = await fetch(`${API_URL}/payments/my`, {
+      credentials: "include",
+    });
+
+    const data = await response.json();
+
+    if (!response.ok) {
+      throw new Error(data.message || "Unable to load payment history.");
+    }
+
+    setPayments(data.payments || []);
+  }, []);
 
   useEffect(() => {
     const loadPage = async () => {
       try {
         setLoading(true);
 
-        const [movieResponse, paymentsResponse] = await Promise.all([
-          fetch(`${API_URL}/movies/${id}`, {
-            credentials: "include",
-          }),
-          fetch(`${API_URL}/payments/my`, {
-            credentials: "include",
-          }),
-        ]);
+        const movieResponse = await fetch(`${API_URL}/movies/${id}`, {
+          credentials: "include",
+        });
 
         const movieData = await movieResponse.json();
 
@@ -64,10 +112,7 @@ function MoviePayment() {
           setError("This movie does not require a premium purchase.");
         }
 
-        if (paymentsResponse.ok) {
-          const paymentData = await paymentsResponse.json();
-          setPayments(paymentData.payments || []);
-        }
+        await loadPayments();
       } catch (err) {
         setError(
           err instanceof Error ? err.message : "Unable to load payment page.",
@@ -78,7 +123,59 @@ function MoviePayment() {
     };
 
     loadPage();
-  }, [id]);
+  }, [id, loadPayments]);
+
+  const moviePayments = payments.filter(
+    (payment) => payment.movie_id === Number(id),
+  );
+
+  const latestPayment = moviePayments[0];
+
+  // Automatically check pending Settlo payments.
+  useEffect(() => {
+    if (
+      latestPayment?.status !== "pending" ||
+      latestPayment.payment_method !== "Settlo"
+    ) {
+      return;
+    }
+
+    const intervalId = window.setInterval(async () => {
+      try {
+        const response = await fetch(
+          `${API_URL}/payments/${latestPayment.id}/status`,
+          {
+            credentials: "include",
+          },
+        );
+
+        if (response.ok) {
+          const data = await response.json();
+
+          if (data.status === "verified") {
+            setNotice("Payment confirmed! Your movie is now unlocked.");
+          }
+
+          if (data.status === "failed") {
+            setNotice(
+              "The previous payment did not complete. You can start a new payment.",
+            );
+          }
+        }
+
+        await loadPayments();
+      } catch (err) {
+        console.error("Payment status refresh error:", err);
+      }
+    }, 5000);
+
+    return () => window.clearInterval(intervalId);
+  }, [
+    latestPayment?.id,
+    latestPayment?.status,
+    latestPayment?.payment_method,
+    loadPayments,
+  ]);
 
   const formatMoney = (amount: number | string) =>
     new Intl.NumberFormat("en-TZ", {
@@ -87,15 +184,19 @@ function MoviePayment() {
       maximumFractionDigits: 0,
     }).format(Number(amount));
 
-  const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
+  // OPTION 1: Settlo automatic mobile-money payment.
+  const handleStartCheckout = async () => {
     setError("");
-    setSuccess("");
+    setNotice("");
 
     if (!movie) return;
 
-    if (!reference.trim()) {
-      setError("Enter your payment transaction reference.");
+    const normalizedPhone = normalizeTanzanianPhone(phoneNumber);
+
+    if (!normalizedPhone) {
+      setError(
+        "Enter a valid Tanzanian mobile number, for example 0712345678.",
+      );
       return;
     }
 
@@ -110,49 +211,73 @@ function MoviePayment() {
         },
         body: JSON.stringify({
           movie_id: movie.id,
-          payment_method: method,
-          transaction_reference: reference.trim(),
+          phone: normalizedPhone,
         }),
       });
 
-      const data = await response.json();
+      const data = (await response.json()) as CheckoutResponse;
 
       if (!response.ok) {
-        throw new Error(data.message || "Payment submission failed.");
+        throw new Error(data.message || "Unable to start payment.");
       }
 
-      setSuccess(
-        data.message ||
-          "Payment submitted. Awaiting administrator verification.",
-      );
-      setReference("");
-
-      const historyResponse = await fetch(`${API_URL}/payments/my`, {
-        credentials: "include",
-      });
-
-      if (historyResponse.ok) {
-        const historyData = await historyResponse.json();
-        setPayments(historyData.payments || []);
+      if (data.status === "verified") {
+        setNotice("Your payment is verified. You can now watch this movie.");
+      } else {
+        setNotice(
+          "Your mobile money payment request has been sent successfully! Please check your phone and enter your PIN to approve the payment.",
+        );
       }
+
+      await loadPayments();
     } catch (err) {
-      setError(
-        err instanceof Error ? err.message : "Payment submission failed.",
-      );
+      setError(err instanceof Error ? err.message : "Unable to start payment.");
     } finally {
       setSubmitting(false);
     }
   };
 
+  // OPTION 2: Copy M-Pesa Lipa number.
+  const handleCopyNumber = async () => {
+    setError("");
+
+    try {
+      await navigator.clipboard.writeText(MPESA_LIPA_NUMBER);
+
+      setCopied(true);
+      setNotice("M-Pesa Lipa number copied successfully.");
+
+      window.setTimeout(() => setCopied(false), 3000);
+    } catch {
+      setError("Unable to copy the number. Please copy 36710656 manually.");
+    }
+  };
+
+  // Prepare WhatsApp confirmation message.
+  const whatsappMessage = movie
+    ? `Hello ${MPESA_BUSINESS_NAME}, I have made an M-Pesa Lipa kwa Simu payment for a movie on LenjyMedia.
+
+Movie: ${movie.title}
+Amount: ${formatMoney(movie.price)}
+M-Pesa Lipa Number: ${MPESA_LIPA_NUMBER}
+
+My M-Pesa transaction ID is: [ENTER YOUR TRANSACTION ID]
+
+Please verify my payment and unlock my movie. Thank you.`
+    : "";
+
+  const whatsappUrl = `https://wa.me/${WHATSAPP_NUMBER}?text=${encodeURIComponent(
+    whatsappMessage,
+  )}`;
+
   const posterUrl = movie?.poster_key
     ? `/uploads/posters/${movie.poster_key.replace(/^posters\//, "")}`
     : null;
 
-  const moviePayments = payments.filter(
-    (payment) => payment.movie_id === Number(id),
-  );
-
-  const latestPayment = moviePayments[0];
+  // Lock the phone number while an existing Settlo payment is pending.
+  const phoneLocked =
+    latestPayment?.status === "pending" &&
+    latestPayment.payment_method === "Settlo";
 
   if (loading) {
     return (
@@ -166,6 +291,7 @@ function MoviePayment() {
     return (
       <main style={pageStyle}>
         <h2>Movie not found</h2>
+
         <Link to="/movies" style={linkStyle}>
           Back to movies
         </Link>
@@ -183,10 +309,10 @@ function MoviePayment() {
         <h1 style={{ fontSize: "30px", marginTop: "25px" }}>Purchase Movie</h1>
 
         <p style={{ color: "#999" }}>
-          Complete your payment submission to request access to this premium
-          movie.
+          Complete your payment to unlock this premium movie.
         </p>
 
+        {/* MOVIE INFORMATION */}
         <section style={cardStyle}>
           <div
             style={{
@@ -236,88 +362,204 @@ function MoviePayment() {
         </section>
 
         {error && <div style={errorStyle}>{error}</div>}
-        {success && <div style={successStyle}>{success}</div>}
+
+        {notice && <div style={noticeStyle}>{notice}</div>}
 
         {latestPayment?.status === "verified" ? (
           <section style={cardStyle}>
             <h2 style={{ color: "#70d6a1" }}>Purchase verified</h2>
+
             <p>Your payment has been verified. You can now watch this movie.</p>
+
             <Link to={`/watch/${movie.id}`} style={buttonLinkStyle}>
               Watch Movie
             </Link>
           </section>
-        ) : latestPayment?.status === "pending" ? (
-          <section style={cardStyle}>
-            <h2 style={{ color: "#e3b64e" }}>Payment awaiting verification</h2>
-            <p style={{ color: "#bbb" }}>
-              Your transaction reference has been submitted. Please wait for the
-              administrator to verify your payment.
-            </p>
-            <p>
-              Reference: <strong>{latestPayment.transaction_reference}</strong>
-            </p>
-          </section>
         ) : (
-          <section style={cardStyle}>
-            <h2 style={{ marginTop: 0 }}>Payment Information</h2>
+          <>
+            {/* OPTION 1: SETTLO MOBILE MONEY */}
+            <section style={cardStyle}>
+              <h2 style={{ marginTop: 0 }}>Option 1: Pay with Mobile Money</h2>
 
-            <p style={{ color: "#bbb", lineHeight: 1.7 }}>
-              Make your payment using the official LenjyMedia payment
-              instructions. Enter the transaction reference you receive after
-              completing the payment.
-            </p>
+              {latestPayment?.status === "pending" ? (
+                <>
+                  <h3 style={{ color: "#e3b64e" }}>Payment pending</h3>
 
-            <p style={{ color: "#e3b64e", fontSize: "13px" }}>
-              Only use payment details officially provided by LenjyMedia.
-              Payment destination details must be configured before accepting
-              real customer payments.
-            </p>
+                  <p style={{ color: "#bbb", lineHeight: 1.7 }}>
+                    {latestPayment.payment_method === "Settlo"
+                      ? "A mobile-money payment request has been sent. Check your phone and approve the payment prompt. Your movie will unlock automatically after Settlo confirms the payment."
+                      : "This payment is still pending. You can start a new Settlo mobile-money payment below."}
+                  </p>
 
-            <form onSubmit={handleSubmit}>
-              <label style={labelStyle} htmlFor="payment-method">
-                Payment Method
-              </label>
+                  {latestPayment.settlo_reference && (
+                    <p>
+                      Settlo reference:{" "}
+                      <strong>{latestPayment.settlo_reference}</strong>
+                    </p>
+                  )}
 
-              <select
-                id="payment-method"
-                value={method}
-                onChange={(event) => setMethod(event.target.value)}
-                style={inputStyle}
-              >
-                <option value="M-Pesa">M-Pesa</option>
-                <option value="Airtel Money">Airtel Money</option>
-                <option value="Tigo Pesa">Tigo Pesa</option>
-                <option value="HaloPesa">HaloPesa</option>
-                <option value="Bank">Bank Transfer</option>
-              </select>
+                  {latestPayment.selcom_order_id && (
+                    <p>
+                      Previous Selcom order:{" "}
+                      <strong>{latestPayment.selcom_order_id}</strong>
+                    </p>
+                  )}
 
-              <label style={labelStyle} htmlFor="transaction-reference">
-                Transaction Reference
-              </label>
+                  {latestPayment.payment_method === "Settlo" && (
+                    <p style={{ color: "#999", fontSize: "13px" }}>
+                      Checking payment status automatically...
+                    </p>
+                  )}
+                </>
+              ) : (
+                <p style={{ color: "#bbb", lineHeight: 1.7 }}>
+                  Enter the mobile-money number that should receive your payment
+                  prompt. You can use your registered number or another valid
+                  Tanzanian mobile number.
+                </p>
+              )}
 
-              <input
-                id="transaction-reference"
-                value={reference}
-                onChange={(event) => setReference(event.target.value)}
-                placeholder="Enter your transaction reference"
-                style={inputStyle}
-                required
-              />
+              <div style={{ marginTop: "22px" }}>
+                <label htmlFor="paymentPhone" style={labelStyle}>
+                  Mobile Money Phone Number
+                </label>
+
+                <input
+                  id="paymentPhone"
+                  type="tel"
+                  value={phoneNumber}
+                  onChange={(event) => setPhoneNumber(event.target.value)}
+                  placeholder="0712345678"
+                  disabled={phoneLocked || submitting}
+                  autoComplete="off"
+                  style={{
+                    ...phoneInputStyle,
+                    opacity: phoneLocked ? 0.65 : 1,
+                    cursor: phoneLocked ? "not-allowed" : "text",
+                  }}
+                />
+
+                <p style={{ color: "#888", fontSize: "12px", lineHeight: 1.6 }}>
+                  Supported mobile networks: Vodacom, Airtel, Tigo and Halotel.
+                  {phoneLocked
+                    ? " This number is locked while the current payment is pending."
+                    : " You can enter another number before paying."}
+                </p>
+              </div>
 
               <button
-                type="submit"
-                disabled={submitting}
+                type="button"
+                onClick={handleStartCheckout}
+                disabled={submitting || phoneLocked}
                 style={{
                   ...submitButtonStyle,
-                  opacity: submitting ? 0.6 : 1,
+                  opacity: submitting || phoneLocked ? 0.6 : 1,
+                  cursor: submitting || phoneLocked ? "not-allowed" : "pointer",
                 }}
               >
-                {submitting ? "Submitting..." : "Submit Payment Reference"}
+                {submitting
+                  ? "Sending payment request..."
+                  : latestPayment?.status === "pending"
+                    ? "Retry / Check Payment"
+                    : "Pay with Mobile Money"}
               </button>
-            </form>
-          </section>
+            </section>
+
+            {/* OPTION 2: MANUAL M-PESA LIPA KWA SIMU */}
+            <section style={manualPaymentCardStyle}>
+              <h2 style={{ marginTop: 0, color: "#70d6a1" }}>
+                Option 2: Lipa kwa Simu (M-Pesa)
+              </h2>
+
+              <p style={{ color: "#bbb", lineHeight: 1.7 }}>
+                Prefer to pay manually? Use the LenjyMedia M-Pesa Lipa number
+                below.
+              </p>
+
+              <div style={mpesaDetailsStyle}>
+                <p style={detailLabelStyle}>M-Pesa Lipa Number</p>
+
+                <h1 style={lipaNumberStyle}>{MPESA_LIPA_NUMBER}</h1>
+
+                <button
+                  type="button"
+                  onClick={handleCopyNumber}
+                  style={copyButtonStyle}
+                >
+                  {copied ? "✓ Number Copied" : "Copy Number"}
+                </button>
+
+                <div style={detailDividerStyle} />
+
+                <p style={detailLabelStyle}>Business / Account Name</p>
+
+                <h3 style={{ marginTop: "5px" }}>{MPESA_BUSINESS_NAME}</h3>
+
+                <p style={detailLabelStyle}>Movie</p>
+
+                <h3 style={{ marginTop: "5px" }}>{movie.title}</h3>
+
+                <p style={detailLabelStyle}>Amount to Pay</p>
+
+                <h2 style={{ color: "#e3b64e", marginTop: "5px" }}>
+                  {formatMoney(movie.price)}
+                </h2>
+              </div>
+
+              <div style={instructionsStyle}>
+                <h3 style={{ marginTop: 0 }}>How to pay</h3>
+
+                <ol
+                  style={{
+                    color: "#ccc",
+                    lineHeight: 1.9,
+                    paddingLeft: "22px",
+                  }}
+                >
+                  <li>Open M-Pesa on your phone.</li>
+                  <li>Select Lipa kwa Simu.</li>
+                  <li>Select the option to enter a business number.</li>
+                  <li>Enter Lipa number 36710656.</li>
+                  <li>Confirm the business name is LENJYMEDIA.</li>
+                  <li>Enter the exact movie amount shown above.</li>
+                  <li>Complete payment using your M-Pesa PIN.</li>
+                </ol>
+              </div>
+
+              <div style={whatsappBoxStyle}>
+                <h3 style={{ marginTop: 0, color: "#70d6a1" }}>
+                  After making your payment
+                </h3>
+
+                <p style={{ color: "#ccc", lineHeight: 1.7 }}>
+                  Contact LenjyMedia on WhatsApp. Send your M-Pesa transaction
+                  ID so your payment can be checked and your movie unlocked.
+                </p>
+
+                <a
+                  href={whatsappUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  style={whatsappButtonStyle}
+                >
+                  WhatsApp Message Sent
+                </a>
+
+                <p style={{ color: "#999", fontSize: "12px" }}>
+                  WhatsApp: +255 629 407 392
+                </p>
+              </div>
+
+              <p style={manualWarningStyle}>
+                Important: Your movie will only be unlocked after LenjyMedia
+                verifies that the M-Pesa payment was received. Clicking the
+                WhatsApp button does not automatically confirm payment.
+              </p>
+            </section>
+          </>
         )}
 
+        {/* PAYMENT HISTORY */}
         <section style={cardStyle}>
           <h2 style={{ marginTop: 0 }}>Payment History</h2>
 
@@ -335,9 +577,18 @@ function MoviePayment() {
                 }}
               >
                 <strong>{formatMoney(payment.amount)}</strong>
+
                 <p style={{ color: "#aaa", fontSize: "13px" }}>
-                  {payment.payment_method} · {payment.transaction_reference}
+                  {payment.payment_method}
+                  {payment.settlo_reference
+                    ? ` · ${payment.settlo_reference}`
+                    : payment.selcom_reference
+                      ? ` · ${payment.selcom_reference}`
+                      : payment.selcom_order_id
+                        ? ` · Order ${payment.selcom_order_id}`
+                        : ""}
                 </p>
+
                 <span
                   style={{
                     color:
@@ -376,6 +627,11 @@ const cardStyle = {
   marginTop: "22px",
 };
 
+const manualPaymentCardStyle = {
+  ...cardStyle,
+  border: "1px solid #397354",
+};
+
 const linkStyle = {
   color: "#e3b64e",
   textDecoration: "none",
@@ -383,24 +639,26 @@ const linkStyle = {
 
 const labelStyle = {
   display: "block",
-  color: "#ccc",
-  fontSize: "13px",
-  margin: "18px 0 8px",
+  color: "#e3b64e",
+  fontSize: "14px",
+  fontWeight: 700,
+  marginBottom: "9px",
 };
 
-const inputStyle = {
+const phoneInputStyle = {
   width: "100%",
-  padding: "13px",
   boxSizing: "border-box" as const,
   background: "#101010",
-  border: "1px solid #444",
-  borderRadius: "6px",
   color: "#fff",
-  fontSize: "14px",
+  border: "1px solid #555",
+  borderRadius: "6px",
+  padding: "14px",
+  fontSize: "16px",
+  outline: "none",
 };
 
 const submitButtonStyle = {
-  marginTop: "22px",
+  marginTop: "12px",
   padding: "13px 20px",
   background: "#d4a63f",
   color: "#111",
@@ -428,12 +686,84 @@ const errorStyle = {
   marginTop: "18px",
 };
 
-const successStyle = {
-  background: "#193528",
-  color: "#8ce0b0",
+const noticeStyle = {
+  background: "#20352b",
+  color: "#a9edc5",
   padding: "13px",
   borderRadius: "7px",
   marginTop: "18px",
+};
+
+const mpesaDetailsStyle = {
+  background: "#101b15",
+  border: "1px solid #397354",
+  borderRadius: "9px",
+  padding: "20px",
+  marginTop: "20px",
+};
+
+const detailLabelStyle = {
+  color: "#999",
+  fontSize: "13px",
+  marginBottom: "5px",
+};
+
+const lipaNumberStyle = {
+  color: "#70d6a1",
+  fontSize: "36px",
+  letterSpacing: "3px",
+  margin: "8px 0 15px",
+};
+
+const copyButtonStyle = {
+  background: "#70d6a1",
+  color: "#101010",
+  border: "none",
+  borderRadius: "6px",
+  padding: "11px 18px",
+  fontWeight: 700,
+  cursor: "pointer",
+};
+
+const detailDividerStyle = {
+  borderTop: "1px solid #30483a",
+  margin: "20px 0",
+};
+
+const instructionsStyle = {
+  background: "#202020",
+  borderRadius: "8px",
+  padding: "18px",
+  marginTop: "18px",
+};
+
+const whatsappBoxStyle = {
+  background: "#17291f",
+  border: "1px solid #397354",
+  borderRadius: "8px",
+  padding: "18px",
+  marginTop: "18px",
+};
+
+const whatsappButtonStyle = {
+  display: "inline-block",
+  background: "#25D366",
+  color: "#071b0e",
+  textDecoration: "none",
+  padding: "13px 18px",
+  borderRadius: "6px",
+  fontWeight: 700,
+  margin: "8px 0 12px",
+};
+
+const manualWarningStyle = {
+  color: "#e3b64e",
+  background: "#302817",
+  borderRadius: "6px",
+  padding: "13px",
+  fontSize: "13px",
+  lineHeight: 1.7,
+  marginBottom: 0,
 };
 
 export default MoviePayment;
