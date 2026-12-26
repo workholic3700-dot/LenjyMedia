@@ -1,5 +1,10 @@
 import { useCallback, useEffect, useState } from "react";
-import { Link, useParams } from "react-router-dom";
+import {
+  Link,
+  useParams,
+  useLocation,
+  useSearchParams,
+} from "react-router-dom";
 
 const API_URL = "/api";
 
@@ -31,6 +36,7 @@ interface Payment {
   settlo_payment_id?: string | null;
   settlo_reference?: string | null;
   settlo_phone?: string | null;
+  settlo_network?: string | null;
   checkout_url?: string | null;
 }
 
@@ -65,6 +71,10 @@ function normalizeTanzanianPhone(phone: string): string | null {
 
 function MoviePayment() {
   const { id } = useParams<{ id: string }>();
+  const location = useLocation();
+  const [searchParams] = useSearchParams();
+
+  const showManualPayment = searchParams.get("method") === "manual";
 
   const [movie, setMovie] = useState<Movie | null>(null);
   const [payments, setPayments] = useState<Payment[]>([]);
@@ -93,6 +103,7 @@ function MoviePayment() {
     const loadPage = async () => {
       try {
         setLoading(true);
+        setError("");
 
         const movieResponse = await fetch(`${API_URL}/movies/${id}`, {
           credentials: "include",
@@ -223,9 +234,11 @@ function MoviePayment() {
 
       if (data.status === "verified") {
         setNotice("Your payment is verified. You can now watch this movie.");
+      } else if (data.next_action?.type === "await_mobile_prompt") {
+        setNotice("Check your phone for a payment request.");
       } else {
         setNotice(
-          "Your mobile money payment request has been sent successfully! Please check your phone and enter your PIN to approve the payment.",
+          `Payment created, but Settlo has not confirmed that a mobile-money prompt is ready. Status: ${data.payment_status || data.status || "pending"}.`,
         );
       }
 
@@ -237,7 +250,7 @@ function MoviePayment() {
     }
   };
 
-  // OPTION 2: Copy M-Pesa Lipa number.
+  // Copy M-Pesa Lipa number.
   const handleCopyNumber = async () => {
     setError("");
 
@@ -274,7 +287,7 @@ Please verify my payment and unlock my movie. Thank you.`
     ? `/uploads/posters/${movie.poster_key.replace(/^posters\//, "")}`
     : null;
 
-  // Lock the phone number while an existing Settlo payment is pending.
+  // Lock phone number while a Settlo payment is pending.
   const phoneLocked =
     latestPayment?.status === "pending" &&
     latestPayment.payment_method === "Settlo";
@@ -295,6 +308,109 @@ Please verify my payment and unlock my movie. Thank you.`
         <Link to="/movies" style={linkStyle}>
           Back to movies
         </Link>
+      </main>
+    );
+  }
+
+  // DEDICATED LIPA KWA SIMU PAGE.
+  if (showManualPayment) {
+    return (
+      <main style={pageStyle}>
+        <div style={{ maxWidth: "750px", margin: "0 auto" }}>
+          <Link to={location.pathname} style={linkStyle}>
+            ← Back to payment options
+          </Link>
+
+          <h1 style={{ fontSize: "30px", marginTop: "25px" }}>Lipa kwa Simu</h1>
+
+          <p style={{ color: "#999", lineHeight: 1.7 }}>
+            Complete your M-Pesa payment using the LenjyMedia business number.
+          </p>
+
+          {error && <div style={errorStyle}>{error}</div>}
+          {notice && <div style={noticeStyle}>{notice}</div>}
+
+          <section style={manualPaymentCardStyle}>
+            <h2 style={{ color: "#70d6a1", marginTop: 0 }}>
+              M-Pesa Payment Details
+            </h2>
+
+            <div style={mpesaDetailsStyle}>
+              <p style={detailLabelStyle}>M-Pesa Lipa Number</p>
+
+              <h1 style={lipaNumberStyle}>{MPESA_LIPA_NUMBER}</h1>
+
+              <button
+                type="button"
+                onClick={handleCopyNumber}
+                style={copyButtonStyle}
+              >
+                {copied ? "✓ Number Copied" : "Copy Number"}
+              </button>
+
+              <div style={detailDividerStyle} />
+
+              <p style={detailLabelStyle}>Business / Account Name</p>
+              <h3>{MPESA_BUSINESS_NAME}</h3>
+
+              <p style={detailLabelStyle}>Movie</p>
+              <h3>{movie.title}</h3>
+
+              <p style={detailLabelStyle}>Amount to Pay</p>
+              <h2 style={{ color: "#e3b64e" }}>{formatMoney(movie.price)}</h2>
+            </div>
+
+            <div style={instructionsStyle}>
+              <h3 style={{ marginTop: 0 }}>How to pay</h3>
+
+              <ol
+                style={{
+                  color: "#ccc",
+                  lineHeight: 1.9,
+                  paddingLeft: 22,
+                }}
+              >
+                <li>Open M-Pesa on your phone.</li>
+                <li>Select Lipa kwa Simu.</li>
+                <li>Select the option to enter a business number.</li>
+                <li>Enter Lipa number 36710656.</li>
+                <li>Confirm the business name is LENJYMEDIA.</li>
+                <li>Enter the exact movie amount shown above.</li>
+                <li>Complete payment using your M-Pesa PIN.</li>
+              </ol>
+            </div>
+
+            <div style={whatsappBoxStyle}>
+              <h3 style={{ color: "#70d6a1", marginTop: 0 }}>
+                After making your payment
+              </h3>
+
+              <p style={{ color: "#ccc", lineHeight: 1.7 }}>
+                Send your M-Pesa transaction ID to LenjyMedia on WhatsApp so
+                your payment can be verified and your movie unlocked.
+              </p>
+
+              <a
+                href={whatsappUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                style={whatsappButtonStyle}
+              >
+                Send Payment Confirmation on WhatsApp
+              </a>
+
+              <p style={{ color: "#999", fontSize: "12px" }}>
+                WhatsApp: +255 629 407 392
+              </p>
+            </div>
+
+            <p style={manualWarningStyle}>
+              Important: Your movie will only be unlocked after LenjyMedia
+              verifies that the M-Pesa payment was received. Sending a WhatsApp
+              message does not automatically confirm payment.
+            </p>
+          </section>
+        </div>
       </main>
     );
   }
@@ -362,7 +478,6 @@ Please verify my payment and unlock my movie. Thank you.`
         </section>
 
         {error && <div style={errorStyle}>{error}</div>}
-
         {notice && <div style={noticeStyle}>{notice}</div>}
 
         {latestPayment?.status === "verified" ? (
@@ -387,16 +502,9 @@ Please verify my payment and unlock my movie. Thank you.`
 
                   <p style={{ color: "#bbb", lineHeight: 1.7 }}>
                     {latestPayment.payment_method === "Settlo"
-                      ? "A mobile-money payment request has been sent. Check your phone and approve the payment prompt. Your movie will unlock automatically after Settlo confirms the payment."
-                      : "This payment is still pending. You can start a new Settlo mobile-money payment below."}
+                      ? "Check your phone for a payment request."
+                      : "This payment is still pending. You can start a new mobile-money payment below."}
                   </p>
-
-                  {latestPayment.settlo_reference && (
-                    <p>
-                      Settlo reference:{" "}
-                      <strong>{latestPayment.settlo_reference}</strong>
-                    </p>
-                  )}
 
                   {latestPayment.selcom_order_id && (
                     <p>
@@ -407,14 +515,15 @@ Please verify my payment and unlock my movie. Thank you.`
 
                   {latestPayment.payment_method === "Settlo" && (
                     <p style={{ color: "#999", fontSize: "13px" }}>
-                      Checking payment status automatically...
+                      <span style={{ color: "#e3b64e" }}>●</span> Checking
+                      payment status automatically...
                     </p>
                   )}
                 </>
               ) : (
                 <p style={{ color: "#bbb", lineHeight: 1.7 }}>
                   Enter the mobile-money number that should receive your payment
-                  prompt. You can use your registered number or another valid
+                  request. You can use your registered number or another valid
                   Tanzanian mobile number.
                 </p>
               )}
@@ -440,10 +549,10 @@ Please verify my payment and unlock my movie. Thank you.`
                 />
 
                 <p style={{ color: "#888", fontSize: "12px", lineHeight: 1.6 }}>
-                  Supported mobile networks: Vodacom, Airtel, Tigo and Halotel.
+                  Supported networks: Vodacom, Airtel, Mixx by Yas and HaloPesa.
                   {phoneLocked
                     ? " This number is locked while the current payment is pending."
-                    : " You can enter another number before paying."}
+                    : ""}
                 </p>
               </div>
 
@@ -457,104 +566,27 @@ Please verify my payment and unlock my movie. Thank you.`
                   cursor: submitting || phoneLocked ? "not-allowed" : "pointer",
                 }}
               >
-                {submitting
-                  ? "Sending payment request..."
-                  : latestPayment?.status === "pending"
-                    ? "Retry / Check Payment"
-                    : "Pay with Mobile Money"}
+                {submitting ? "Processing Payment..." : "Pay with Mobile Money"}
               </button>
             </section>
 
-            {/* OPTION 2: MANUAL M-PESA LIPA KWA SIMU */}
+            {/* OPTION 2: DEDICATED LIPA KWA SIMU LINK */}
             <section style={manualPaymentCardStyle}>
               <h2 style={{ marginTop: 0, color: "#70d6a1" }}>
                 Option 2: Lipa kwa Simu (M-Pesa)
               </h2>
 
               <p style={{ color: "#bbb", lineHeight: 1.7 }}>
-                Prefer to pay manually? Use the LenjyMedia M-Pesa Lipa number
-                below.
+                Prefer to pay manually? Open the M-Pesa payment details and
+                follow the instructions.
               </p>
 
-              <div style={mpesaDetailsStyle}>
-                <p style={detailLabelStyle}>M-Pesa Lipa Number</p>
-
-                <h1 style={lipaNumberStyle}>{MPESA_LIPA_NUMBER}</h1>
-
-                <button
-                  type="button"
-                  onClick={handleCopyNumber}
-                  style={copyButtonStyle}
-                >
-                  {copied ? "✓ Number Copied" : "Copy Number"}
-                </button>
-
-                <div style={detailDividerStyle} />
-
-                <p style={detailLabelStyle}>Business / Account Name</p>
-
-                <h3 style={{ marginTop: "5px" }}>{MPESA_BUSINESS_NAME}</h3>
-
-                <p style={detailLabelStyle}>Movie</p>
-
-                <h3 style={{ marginTop: "5px" }}>{movie.title}</h3>
-
-                <p style={detailLabelStyle}>Amount to Pay</p>
-
-                <h2 style={{ color: "#e3b64e", marginTop: "5px" }}>
-                  {formatMoney(movie.price)}
-                </h2>
-              </div>
-
-              <div style={instructionsStyle}>
-                <h3 style={{ marginTop: 0 }}>How to pay</h3>
-
-                <ol
-                  style={{
-                    color: "#ccc",
-                    lineHeight: 1.9,
-                    paddingLeft: "22px",
-                  }}
-                >
-                  <li>Open M-Pesa on your phone.</li>
-                  <li>Select Lipa kwa Simu.</li>
-                  <li>Select the option to enter a business number.</li>
-                  <li>Enter Lipa number 36710656.</li>
-                  <li>Confirm the business name is LENJYMEDIA.</li>
-                  <li>Enter the exact movie amount shown above.</li>
-                  <li>Complete payment using your M-Pesa PIN.</li>
-                </ol>
-              </div>
-
-              <div style={whatsappBoxStyle}>
-                <h3 style={{ marginTop: 0, color: "#70d6a1" }}>
-                  After making your payment
-                </h3>
-
-                <p style={{ color: "#ccc", lineHeight: 1.7 }}>
-                  Contact LenjyMedia on WhatsApp. Send your M-Pesa transaction
-                  ID so your payment can be checked and your movie unlocked.
-                </p>
-
-                <a
-                  href={whatsappUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  style={whatsappButtonStyle}
-                >
-                  WhatsApp Message Sent
-                </a>
-
-                <p style={{ color: "#999", fontSize: "12px" }}>
-                  WhatsApp: +255 629 407 392
-                </p>
-              </div>
-
-              <p style={manualWarningStyle}>
-                Important: Your movie will only be unlocked after LenjyMedia
-                verifies that the M-Pesa payment was received. Clicking the
-                WhatsApp button does not automatically confirm payment.
-              </p>
+              <Link
+                to={`${location.pathname}?method=manual`}
+                style={lipaPageButtonStyle}
+              >
+                Lipa kwa Simu →
+              </Link>
             </section>
           </>
         )}
@@ -580,13 +612,6 @@ Please verify my payment and unlock my movie. Thank you.`
 
                 <p style={{ color: "#aaa", fontSize: "13px" }}>
                   {payment.payment_method}
-                  {payment.settlo_reference
-                    ? ` · ${payment.settlo_reference}`
-                    : payment.selcom_reference
-                      ? ` · ${payment.selcom_reference}`
-                      : payment.selcom_order_id
-                        ? ` · Order ${payment.selcom_order_id}`
-                        : ""}
                 </p>
 
                 <span
@@ -666,6 +691,17 @@ const submitButtonStyle = {
   borderRadius: "6px",
   fontWeight: 700,
   cursor: "pointer",
+};
+
+const lipaPageButtonStyle = {
+  display: "inline-block",
+  marginTop: "10px",
+  padding: "13px 22px",
+  background: "#70d6a1",
+  color: "#101010",
+  borderRadius: "6px",
+  textDecoration: "none",
+  fontWeight: 700,
 };
 
 const buttonLinkStyle = {

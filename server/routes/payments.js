@@ -19,6 +19,13 @@ const SETTLO_BASE_URL = (
 
 const SETTLO_VERSION = "2026-04-29";
 
+const SUPPORTED_SETTLO_NETWORKS = new Set([
+  "vodacom",
+  "tigo",
+  "airtel",
+  "halotel",
+]);
+
 const FINAL_SETTLO_STATES = [
   "FAILED",
   "EXPIRED",
@@ -66,7 +73,7 @@ function getMerchantReference(paymentId) {
   return `LENJYMEDIA-${paymentId}`;
 }
 
-async function createSettloPayment(payment, movie) {
+async function createSettloPayment(payment, movie, network) {
   const phone = normalizeTanzanianPhone(payment.settlo_phone);
 
   if (!phone) {
@@ -81,15 +88,19 @@ async function createSettloPayment(payment, movie) {
 
   const merchantReference = getMerchantReference(payment.id);
 
+  const methodData = { phone };
+
+  if (network) {
+    methodData.network = network;
+  }
+
   const payload = {
     amount: {
       value: amount,
       currency: "TZS",
     },
     method: "mobile_money",
-    method_data: {
-      phone,
-    },
+    method_data: methodData,
     merchant_reference: merchantReference,
     description: `LenjyMedia movie: ${movie.title}`,
   };
@@ -317,11 +328,24 @@ router.post("/", requireCustomer, async (req, res) => {
       req.body.phone || customer.phone
     );
 
+    const requestedNetwork = req.body.network ?? null;
+
     if (!requestedPhone) {
       return res.status(400).json({
         success: false,
         message:
           "Enter a valid Tanzanian mobile number, for example 0712345678.",
+      });
+    }
+
+    if (
+      requestedNetwork !== null &&
+      (typeof requestedNetwork !== "string" ||
+        !SUPPORTED_SETTLO_NETWORKS.has(requestedNetwork))
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Select a supported mobile network.",
       });
     }
 
@@ -354,18 +378,25 @@ router.post("/", requireCustomer, async (req, res) => {
       [customerId, movieId]
     );
 
+    // --------------------------------------------------
+    // CHECK AND RESUME EXISTING PAYMENT
+    // --------------------------------------------------
+
     let payment = null;
 
     if (existingPending.rows.length > 0) {
       payment = existingPending.rows[0];
 
-      // Check the provider first when an intent already exists.
-      // This allows a new attempt after a terminal failure.
+      // Check Settlo's latest status BEFORE deciding
+      // whether the customer can start another payment.
+      let providerPayment = null;
+
       if (payment.settlo_payment_id) {
-        const providerPayment = await retrieveSettloPayment(
+        providerPayment = await retrieveSettloPayment(
           payment.settlo_payment_id
         );
 
+        // Payment already succeeded.
         if (providerPayment.state === "SUCCEEDED") {
           const verified = await markSettloPaymentVerified(
             payment,
@@ -388,6 +419,8 @@ router.post("/", requireCustomer, async (req, res) => {
           });
         }
 
+        // Settlo confirms the old payment reached a final state.
+        // Mark it failed so a new payment can be created.
         if (FINAL_SETTLO_STATES.includes(providerPayment.state)) {
           await lockClient.query(
             `UPDATE payments
@@ -400,37 +433,46 @@ router.post("/", requireCustomer, async (req, res) => {
           );
 
           payment = null;
-        } else {
-          const savedPhone = normalizeTanzanianPhone(
-            payment.settlo_phone || customer.phone
-          );
+        }
+      }
 
-          if (!savedPhone || savedPhone !== requestedPhone) {
-            return res.status(409).json({
-              success: false,
-              message:
-                "A payment is already pending for another phone number. Complete or wait for that payment to expire before using a different number.",
-            });
-          }
+      // The old payment is still pending, or it has no provider ID.
+      if (payment) {
+        const savedPhone = normalizeTanzanianPhone(
+          payment.settlo_phone || customer.phone
+        );
 
-          if (!payment.settlo_phone) {
-            await lockClient.query(
-              `UPDATE payments
-               SET settlo_phone = $1,
-                   updated_at = CURRENT_TIMESTAMP
-               WHERE id = $2
-                 AND status = 'pending'`,
-              [savedPhone, payment.id]
-            );
+        const savedNetwork = payment.settlo_network ?? null;
 
-            payment.settlo_phone = savedPhone;
-          }
+        // Do not reuse a payment with a different phone number.
+        if (!savedPhone || savedPhone !== requestedPhone) {
+          return res.status(409).json({
+            success: false,
+            message:
+              "A payment is already pending for another phone number. Resolve the existing payment before using another number.",
+            payment_id: payment.id,
+          });
+        }
 
+        // Do not reuse a payment with a different network.
+        if (savedNetwork !== requestedNetwork) {
+          return res.status(409).json({
+            success: false,
+            message:
+              "A payment is already pending with a different network selection. Wait until the existing payment is completed or reaches a final status before selecting another network.",
+            payment_id: payment.id,
+            saved_network: savedNetwork,
+          });
+        }
+
+        // Existing provider payment is still pending.
+        // Reuse it instead of creating another payment.
+        if (payment.settlo_payment_id && providerPayment) {
           return res.json({
             success: true,
             message:
               providerPayment.message ||
-              "Please approve the payment prompt on your phone.",
+              "Your payment is still pending. Check your phone and approve the request if it has arrived.",
             payment_id: payment.id,
             settlo_payment_id: payment.settlo_payment_id,
             reference: payment.settlo_reference,
@@ -438,28 +480,9 @@ router.post("/", requireCustomer, async (req, res) => {
             next_action: providerPayment.next_action || null,
           });
         }
-      } else {
-        // An old record without a provider ID may be retried.
-        const savedPhone = normalizeTanzanianPhone(
-          payment.settlo_phone || customer.phone
-        );
 
-        if (!savedPhone) {
-          return res.status(409).json({
-            success: false,
-            message:
-              "The previous payment has no valid saved phone number. Please contact support.",
-          });
-        }
-
-        if (savedPhone !== requestedPhone) {
-          return res.status(409).json({
-            success: false,
-            message:
-              "A payment is already pending for another phone number. Please use that number or wait until the payment is resolved.",
-          });
-        }
-
+        // Existing payment has no provider ID.
+        // Only update its phone if the phone was previously missing.
         if (!payment.settlo_phone) {
           await lockClient.query(
             `UPDATE payments
@@ -475,14 +498,18 @@ router.post("/", requireCustomer, async (req, res) => {
       }
     }
 
-    // Create a new payment if there is no reusable pending payment.
+    // --------------------------------------------------
+    // CREATE A NEW PAYMENT
+    // --------------------------------------------------
+
     if (!payment) {
       const amount = Number(movie.price);
 
-      if (!Number.isFinite(amount) || amount <= 0) {
+      if (!Number.isFinite(amount) || amount < 500) {
         return res.status(400).json({
           success: false,
-          message: "This movie has an invalid price.",
+          message:
+            "This movie's price is below the TZS 500 minimum for mobile-money payments.",
         });
       }
 
@@ -494,19 +521,31 @@ router.post("/", requireCustomer, async (req, res) => {
           currency,
           payment_method,
           status,
-          settlo_phone
+          settlo_phone,
+          settlo_network
         )
-        VALUES ($1, $2, $3, 'TZS', 'Settlo', 'pending', $4)
+        VALUES ($1, $2, $3, 'TZS', 'Settlo', 'pending', $4, $5)
         RETURNING *`,
-        [customerId, movieId, amount, requestedPhone]
+        [
+          customerId,
+          movieId,
+          amount,
+          requestedPhone,
+          requestedNetwork,
+        ]
       );
 
       payment = insertResult.rows[0];
     }
 
+    // --------------------------------------------------
+    // SEND PAYMENT REQUEST TO SETTLO
+    // --------------------------------------------------
+
     const settloPayment = await createSettloPayment(
       payment,
-      movie
+      movie,
+      payment.settlo_network
     );
 
     if (
@@ -546,7 +585,7 @@ router.post("/", requireCustomer, async (req, res) => {
       success: true,
       message:
         settloPayment.message ||
-        "Payment request sent. Please check your phone.",
+        "Payment request created. Check your phone for a payment prompt.",
       payment_id: payment.id,
       settlo_payment_id: settloPayment.id,
       reference: settloPayment.ref,
@@ -562,7 +601,7 @@ router.post("/", requireCustomer, async (req, res) => {
     return res.status(502).json({
       success: false,
       message:
-        "Could not create or retrieve the payment. Your payment record remains pending and can be retried.",
+        "Could not create or retrieve the payment. Check the payment status before attempting another payment.",
     });
   } finally {
     if (lockClient) {
@@ -1057,6 +1096,7 @@ router.get("/my", requireCustomer, async (req, res) => {
          p.settlo_payment_id,
          p.settlo_reference,
          p.settlo_phone,
+         p.settlo_network,
          p.checkout_url,
          p.status,
          p.created_at,

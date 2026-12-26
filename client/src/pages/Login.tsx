@@ -20,7 +20,7 @@ function Login() {
 
       await login(email.trim(), password);
 
-      navigate("/", { replace: true });
+      navigate("/customer-dashboard", { replace: true });
     } catch (err) {
       setError(err instanceof Error ? err.message : "Unable to log in.");
     } finally {

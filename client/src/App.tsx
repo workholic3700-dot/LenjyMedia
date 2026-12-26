@@ -8,8 +8,11 @@ import Login from "./pages/Login";
 import Register from "./pages/Register";
 import MoviePayment from "./pages/MoviePayment";
 import CustomerAccount from "./pages/CustomerAccount";
+import CustomerDashboard from "./pages/CustomerDashboard";
 
 import Footer from "./components/Footer";
+
+import CustomerProtectedRoute from "./components/CustomerProtectedRoute";
 
 import AdminLogin from "./pages/AdminLogin";
 import AdminProtectedRoute from "./components/AdminProtectedRoute";
@@ -42,6 +45,11 @@ function App() {
         <Route path="/register" element={<Register />} />
         <Route path="/account" element={<CustomerAccount />} />
         <Route path="/movies/:id/payment" element={<MoviePayment />} />
+      </Route>
+
+      {/* Protected customer dashboard */}
+      <Route element={<CustomerProtectedRoute />}>
+        <Route path="/customer-dashboard" element={<CustomerDashboard />} />
       </Route>
 
       {/* Admin login */}
